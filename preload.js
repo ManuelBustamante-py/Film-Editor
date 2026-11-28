@@ -68,6 +68,8 @@ contextBridge.exposeInMainWorld('captureApi', {
   forgetRecent: call('capture:forgetRecent'),
   calibrate: call('capture:calibrate'),
   identifyAudio: call('capture:identifyAudio'),
+  pcMeter: call('capture:pcMeter'),
+  onPcLevels: on('capture:pcLevels'),
   benchmark: call('capture:benchmark'),
   onBench: on('capture:bench'),
   previewSource: call('capture:previewSource'),

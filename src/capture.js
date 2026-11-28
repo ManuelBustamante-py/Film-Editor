@@ -19,6 +19,7 @@ const path = require('path');
 const os = require('os');
 const { EventEmitter } = require('events');
 const engine = require('./engine');
+const audioHelper = require('./audio-helper');
 
 const SEG = 1;                 // duración de cada segmento (s)
 const AUDIO_BUFFER_MS = 20;    // búfer de captura de DirectShow (ms)
@@ -140,8 +141,19 @@ async function resolveAudioSources(list) {
   const devs = devCache.devs;
   if (!devs) return { sources: list, missing: [] };
   const missing = [];
+  let outs = null;
+  if (wanted.some((a) => a.kind === 'out' && a.target && a.target !== 'default')) outs = (await audioHelper.list().catch(() => ({ outputs: null }))).outputs;
   const sources = (list || []).map((a) => {
     if (a.enabled === false || !a.device) return a;
+    // Sonido del PC: un programa se espera aunque aún no esté abierto; una salida, si existe.
+    if (a.kind === 'app' || (a.kind === 'out' && (!a.target || a.target === 'default'))) return a;
+    if (a.kind === 'out') {
+      if (!outs || outs.some((o) => o.id === a.target)) return a;
+      const byName = outs.find((o) => `Sonido del PC: ${o.name}` === a.device);
+      if (byName) return { ...a, target: byName.id };
+      missing.push(a.label || a.device);
+      return { ...a, enabled: false };
+    }
     if (a.alt && devs.some((d) => d.alt === a.alt)) return a;
     const byName = devs.find((d) => d.name === a.device);
     if (byName) return { ...a, alt: byName.alt };
@@ -366,7 +378,7 @@ function trackTitles(sources, separate) {
 }
 
 // startAt: segundos desde que se fijó la base de tiempo (0 al empezar; más al reconectar).
-function buildArgs(s, caps, enc, conv, { base, nowUs, dir, startAt = 0 }) {
+function buildArgs(s, caps, enc, conv, { base, nowUs, dir, startAt = 0, pipes = {} }) {
   const src = videoSource(s, caps);
   const args = ['-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'pipe:1', '-stats_period', '0.5', '-y', '-copyts'];
   const sources = (s.audio || []).filter((a) => a.enabled !== false && a.device);
@@ -376,6 +388,12 @@ function buildArgs(s, caps, enc, conv, { base, nowUs, dir, startAt = 0 }) {
     // Solo pruebas: tono sintético en lugar del dispositivo (FOTOGRAMA_FAKE_AUDIO=1).
     if (process.env.FOTOGRAMA_FAKE_AUDIO === '1') {
       args.push('-thread_queue_size', '4096', '-use_wallclock_as_timestamps', '1', '-itsoffset', (-Date.now() / 1000).toFixed(6), '-f', 'lavfi', '-i', 'sine=f=440:r=48000:samples_per_frame=960,arealtime');
+      return;
+    }
+    // Sonido del PC (ayudante WASAPI): PCM por un tubo con nombre, sellado con la hora real como el vídeo.
+    if (audioHelper.isLoopback(a)) {
+      args.push('-thread_queue_size', '4096', '-f', 's16le', '-ar', '48000', '-ac', '2', '-use_wallclock_as_timestamps', '1',
+        '-itsoffset', (-nowUs / 1e6 + (Number(a.offsetMs) || 0) / 1000).toFixed(6), '-i', pipes[a.id] || `\\\\.\\pipe\\fotograma-${a.id}`);
       return;
     }
     args.push('-thread_queue_size', '4096', '-f', 'dshow', '-audio_buffer_size', String(AUDIO_BUFFER_MS),
@@ -915,13 +933,26 @@ class Capture extends EventEmitter {
     const dir = await fsp.mkdtemp(path.join(this.tmpRoot, 's-'));
     fs.writeFileSync(path.join(dir, 'owner'), String(process.pid));
     const startAt = Math.max(0, Date.now() / 1000 - this.lock.nowUs / 1e6);
-    const { args, titles, ids, vols } = buildArgs(s, caps, enc, conv, { base: this.lock.base, nowUs: this.lock.nowUs, dir, startAt });
+    // Sonido del PC sin Voicemeeter: un ayudante por fuente, cada uno con su tubo.
+    const helpers = [], pipes = {};
+    try {
+      for (const a of s.audio.filter((x) => x.enabled !== false && x.device && audioHelper.isLoopback(x))) {
+        const hp = await audioHelper.startCapture(a, (msg) => this.helperError(a, msg));
+        helpers.push(hp.child);
+        pipes[a.id] = hp.pipe;
+      }
+    } catch (e) {
+      helpers.forEach((c) => { try { c.kill(); } catch { /* ignorar */ } });
+      fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+      throw new Error(`No se pudo capturar el sonido del PC: ${e.message}`);
+    }
+    const { args, titles, ids, vols } = buildArgs(s, caps, enc, conv, { base: this.lock.base, nowUs: this.lock.nowUs, dir, startAt, pipes });
     this.titles = titles;
     const child = spawn(engine.bin.ffmpeg, args, { windowsHide: true });
     if (!s.gameFirst) try { os.setPriority(child.pid, os.constants.priority.PRIORITY_ABOVE_NORMAL); } catch { /* ignorar */ }
     const throttle = disablePowerThrottling(child.pid);
     const ss = this.session = {
-      child, dir, segs: [], listPos: 0, listBuf: '', minOffset: null, ready: false, stopping: false,
+      child, helpers, dir, segs: [], listPos: 0, listBuf: '', minOffset: null, ready: false, stopping: false,
       fps: 0, drops: 0, speed: 0, err: '', encoderLabel: `${enc.label} · ${enc.codec.toUpperCase()}`,
       diskBytes: 0, started: Date.now(), startAt, settings: clone(s), audioIds: ids, vols, ticks: !!videoSource(s, caps).ticks, method: s.video.source === 'monitor' ? monitorMethod(s, caps) : 'wgc',
     };
@@ -1062,6 +1093,7 @@ class Capture extends EventEmitter {
 
   onExit(ss, code) {
     ss.exited = true;
+    for (const c of ss.helpers || []) { try { c.stdin.end(); c.kill(); } catch { /* ignorar */ } }
     clearInterval(ss.poll);
     this.pollSegments(ss);
     if (this.session !== ss) {
@@ -1094,6 +1126,15 @@ class Capture extends EventEmitter {
   }
 
   kill(ss) { try { ss.child.kill(); } catch { /* ignorar */ } }
+
+  // Un aviso por fuente y mensaje (el ayudante reintenta cada 2 s si la salida no se puede abrir).
+  helperError(a, msg) {
+    this.helperWarned = this.helperWarned || new Set();
+    const k = `${a.id}|${msg}`;
+    if (this.helperWarned.has(k)) return;
+    this.helperWarned.add(k);
+    this.emit('event', { type: 'error', message: `«${a.label || a.device}»: ${msg}` });
+  }
 
   // La pantalla cambió de resolución (p. ej. el juego entra en pantalla completa a 1440×1044).
   // Si el cambio se mantiene unos segundos, la captura adopta el tamaño nuevo: así no quedan

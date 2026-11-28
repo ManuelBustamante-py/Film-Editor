@@ -1,7 +1,7 @@
 {
   "name": "fotograma-studio",
   "productName": "Fotograma Studio",
-  "version": "3.4.4",
+  "version": "3.5.0",
   "description": "Editor de vídeo de escritorio con captura de pantalla y clips instantáneos: unir, recortar, comprimir, velocidad, fotogramas y filtros de color.",
   "main": "main.js",
   "author": "Manuel Bustamante",
@@ -10,8 +10,8 @@
     "start": "node scripts/start.js",
     "test": "node test/engine-test.js",
     "icon": "electron scripts/make-icon.js",
-    "vendor": "node scripts/vendor-ffmpeg.js && node scripts/vendor-whisper.js",
-    "dist": "node scripts/vendor-ffmpeg.js && node scripts/vendor-whisper.js && electron-builder --win nsis portable"
+    "vendor": "node scripts/vendor-ffmpeg.js && node scripts/vendor-whisper.js && node scripts/build-audio-helper.js",
+    "dist": "node scripts/vendor-ffmpeg.js && node scripts/vendor-whisper.js && node scripts/build-audio-helper.js && electron-builder --win nsis portable"
   },
   "build": {
     "appId": "com.fotograma.studio",
@@ -40,6 +40,10 @@
       {
         "from": "vendor/whisper",
         "to": "whisper"
+      },
+      {
+        "from": "vendor/audio",
+        "to": "audio"
       }
     ],
     "win": {

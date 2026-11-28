@@ -10,7 +10,7 @@
 
   let S = null;                 // ajustes (los guarda el proceso principal)
   let status = {};
-  let devices = { audio: [], monitors: [], windows: [] };
+  let devices = { audio: [], monitors: [], windows: [], outputs: [], apps: [] };
   let caps = null;
   let resolutions = [];
   let voice = { state: 'off', models: {} };
@@ -24,6 +24,8 @@
   let meterCtx = null;
   const meters = new Map();     // id de fuente → { stream, analyser, buf, el }
   let meterRaf = 0;
+  const pcLevels = new Map();   // id de fuente del sonido del PC → pico (medidor de Windows)
+  let offPcLevels = null;
   let voiceLevel = 0, voiceHeard = '', voiceDevices = [];
   const downloadPct = {};
   let root = null;
@@ -153,10 +155,12 @@
     try {
       devices = await unwrap(api.devices(opts));
       // Primera vez: monitor principal y, si existe, el micrófono como fuente.
-      if (firstRun && !S.audio.length && devices.audio.length) {
+      if (firstRun && !S.audio.length && (devices.audio.length || (devices.outputs || []).length)) {
         firstRun = false;
         const mic = devices.audio.find((d) => /micr|mic\b/i.test(d.name) && !/voicemeeter/i.test(d.name)) || devices.audio[0];
-        await set({ audio: [newSource(mic)] });
+        const first = mic ? [newSource(mic)] : [];
+        if (!devices.audio.some((d) => /voicemeeter/i.test(d.name)) && (devices.outputs || []).length) first.push(newPcSource({ kind: 'out', target: 'default' }));
+        await set({ audio: first });
       }
     } catch (e) { toast(`No se pudieron listar los dispositivos: ${e.message}`, 'err'); }
     renderVideo();
@@ -370,25 +374,52 @@
     return { id: uid('s'), device: d.name, alt: d.alt, label: d.name.replace(/\s*\(.*\)\s*$/, '').replace(/^Voicemeeter /, 'VM ') || d.name, volume: 1, muted: false, offsetMs: 0, enabled: true };
   }
 
+  // Nombre bonito de un programa: «VALORANT-Win64-Shipping» → «VALORANT».
+  const appLabel = (a) => {
+    const n = String(a.description || a.name || '').replace(/-Win64-Shipping$/i, '').replace(/\.exe$/i, '').trim();
+    return n || a.name;
+  };
+
+  // Sonido del PC sin Voicemeeter: una salida (lo que suena por ella) o un programa suelto.
+  function newPcSource({ kind, target, name, label }) {
+    if (kind === 'app') return { id: uid('s'), kind, target, device: `Programa: ${target}`, label: label || target, volume: 1, muted: false, offsetMs: 0, enabled: true };
+    const out = (devices.outputs || []).find((o) => o.id === target);
+    const device = target === 'default' ? 'Sonido del PC (salida predeterminada)' : `Sonido del PC: ${name || (out && out.name) || target}`;
+    return { id: uid('s'), kind: 'out', target, device, label: label || (target === 'default' ? 'Sonido del PC' : (name || (out && out.name) || 'Salida').replace(/\s*\(.*\)\s*$/, '')), volume: 1, muted: false, offsetMs: 0, enabled: true };
+  }
+  const isPc = (a) => a && (a.kind === 'out' || a.kind === 'app');
+
   function renderMixer() {
     const c = $('#cap-mixer');
     if (!c || !S) return;
     c.innerHTML = '';
     const used = new Set(S.audio.map((a) => a.device));
+    const usedPc = new Set(S.audio.filter(isPc).map((a) => `${a.kind}:${a.target}`));
     const free = devices.audio.filter((d) => !used.has(d.name));
+    const freeOut = [{ id: 'default', name: 'Salida predeterminada' }, ...(devices.outputs || [])].filter((o) => !usedPc.has(`out:${o.id}`));
+    const freeApps = devices.appLoopback === false ? [] : (devices.apps || []).filter((a) => !usedPc.has(`app:${a.name}`) && !/^(voicemeeter|audiodg|vb-audio)/i.test(a.name));
     c.append(h('div', { class: 'cap-card-head' }, h('span', { html: icon('volume') }), h('h3', null, 'Mezclador de audio'),
       h('button', { class: 'btn small ghost', title: 'Mide y corrige el retraso de cada fuente con destellos y pitidos', html: icon('target'),
         disabled: !S.audio.length, onclick: calibrate }, 'Calibrar'),
-      h('button', { class: 'btn small ghost', title: 'Descubre qué programa suena en cada fuente (por ejemplo, qué bus de Voicemeeter lleva el juego)', html: icon('eye'),
-        disabled: !S.audio.length, onclick: identifyAudio }, 'Identificar')));
+      h('button', { class: 'btn small ghost', title: 'Descubre qué programa suena en cada fuente y qué programas suenan en el PC (con o sin Voicemeeter)', html: icon('eye'),
+        onclick: identifyAudio }, 'Identificar')));
     const list = h('div', { class: 'mix-list' });
-    if (!S.audio.length) list.append(h('div', { class: 'hint mix-empty' }, 'Sin fuentes de audio: el vídeo se grabará en silencio. Añade tu micrófono y las salidas de Voicemeeter que quieras.'));
+    if (!S.audio.length) list.append(h('div', { class: 'hint mix-empty' }, 'Sin fuentes de audio: el vídeo se grabará en silencio. Añade tu micrófono, el sonido del PC o un programa concreto (el juego, Spotify, Discord…).'));
     S.audio.forEach((a) => list.append(mixRow(a)));
     c.append(list);
     const add = h('select', { class: 'mix-add', onchange: (e) => {
-      const d = devices.audio.find((x) => x.name === e.target.value);
-      if (d) { set({ audio: [...S.audio, newSource(d)] }); renderMixer(); startMeters(); }
-    } }, h('option', { value: '' }, free.length ? '+ Añadir fuente de audio…' : 'No hay más dispositivos'), ...free.map((d) => h('option', { value: d.name }, d.name)));
+      const v = e.target.value;
+      let src = null;
+      if (v.startsWith('in:')) { const d = devices.audio.find((x) => x.name === v.slice(3)); if (d) src = newSource(d); }
+      else if (v.startsWith('out:')) { const o = freeOut.find((x) => x.id === v.slice(4)); if (o) src = newPcSource({ kind: 'out', target: o.id, name: o.name }); }
+      else if (v.startsWith('app:')) { const a = freeApps.find((x) => x.name === v.slice(4)); if (a) src = newPcSource({ kind: 'app', target: a.name, label: appLabel(a) }); }
+      if (src) { set({ audio: [...S.audio, src] }); renderMixer(); startMeters(); }
+    } }, h('option', { value: '' }, free.length || freeOut.length || freeApps.length ? '+ Añadir fuente de audio…' : 'No hay más dispositivos'),
+      free.length ? h('optgroup', { label: 'Micrófonos y entradas' }, ...free.map((d) => h('option', { value: `in:${d.name}` }, d.name))) : null,
+      freeOut.length ? h('optgroup', { label: 'Sonido del PC (todo lo que suena por una salida)' }, ...freeOut.map((o) => h('option', { value: `out:${o.id}` }, o.id === 'default' ? 'Sonido del PC · salida predeterminada' : o.name))) : null,
+      freeApps.length ? h('optgroup', { label: 'Un programa (solo su sonido)' }, ...freeApps.map((a) => h('option', { value: `app:${a.name}` }, appLabel(a)))) : null);
+    // La lista de programas se actualiza al abrirla (por si se acaba de abrir el juego).
+    add.addEventListener('mousedown', () => { if (Date.now() - (renderMixer.lastRefresh || 0) > 5000) { renderMixer.lastRefresh = Date.now(); refreshDevices(); } });
     c.append(h('div', { class: 'mix-foot' }, add,
       h('label', { class: 'check-row', title: 'Además de la mezcla, guarda cada fuente en su propia pista (como las pistas de OBS)' },
         h('input', { type: 'checkbox', class: 'switch', checked: S.separateTracks, onchange: (e) => set({ separateTracks: e.target.checked }) }), 'Pistas separadas'),
@@ -433,6 +464,11 @@
   async function startMeters() {
     stopMeters();
     if (!visible || !S.audio.length) return;
+    const pc = S.audio.filter(isPc);
+    if (pc.length) {
+      offPcLevels = api.onPcLevels((list) => list.forEach((x) => pcLevels.set(x.id, x.level)));
+      api.pcMeter(pc.map((a) => ({ id: a.id, kind: a.kind, target: a.target }))).catch(() => {});
+    }
     let inputs = [];
     try {
       inputs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audioinput');
@@ -445,6 +481,7 @@
     if (!meterCtx) meterCtx = new AudioContext();
     if (meterCtx.state !== 'running') meterCtx.resume().catch(() => {});
     for (const a of S.audio) {
+      if (isPc(a)) continue;
       const short = a.device.replace(/\s*\(.*\)\s*$/, '');
       const d = inputs.find((x) => x.label === a.device) || inputs.find((x) => x.label.startsWith(short));
       if (!d) continue;
@@ -465,19 +502,24 @@
         const el = root.querySelector(`.mix-row[data-id="${a.id}"] .mix-meter`);
         if (!el) continue;
         let lvl = 0;
-        if (m) {
-          m.analyser.getFloatTimeDomainData(m.buf);
+        const pcm = isPc(a) ? (meters.get(a.id) || meters.set(a.id, { pc: true, peak: 0, peakT: 0 }).get(a.id)) : null;
+        if (m || pcm) {
+          const mm = m || pcm;
           let pk = 0;
-          for (let i = 0; i < m.buf.length; i++) pk = Math.max(pk, Math.abs(m.buf[i]));
+          if (pcm) pk = pcLevels.get(a.id) || 0;
+          else {
+            m.analyser.getFloatTimeDomainData(m.buf);
+            for (let i = 0; i < m.buf.length; i++) pk = Math.max(pk, Math.abs(m.buf[i]));
+          }
           pk *= a.muted ? 0 : a.volume;
           const db = pk > 0 ? 20 * Math.log10(pk) : -90;
           lvl = clamp((db + 60) / 60, 0, 1);
           const now = performance.now();
-          if (lvl >= m.peak || now - m.peakT > 1200) { m.peak = lvl; m.peakT = now; }
-          el.lastChild.style.left = `${m.peak * 100}%`;
+          if (lvl >= mm.peak || now - mm.peakT > 1200) { mm.peak = lvl; mm.peakT = now; }
+          el.lastChild.style.left = `${mm.peak * 100}%`;
         }
         el.firstChild.style.width = `${(1 - lvl) * 100}%`;
-        el.classList.toggle('none', !m);
+        el.classList.toggle('none', !m && !pcm);
       }
     };
     loop();
@@ -485,8 +527,10 @@
 
   function stopMeters() {
     cancelAnimationFrame(meterRaf);
-    for (const m of meters.values()) m.stream.getTracks().forEach((t) => t.stop());
+    for (const m of meters.values()) if (m.stream) m.stream.getTracks().forEach((t) => t.stop());
     meters.clear();
+    if (offPcLevels) { offPcLevels(); offPcLevels = null; api.pcMeter([]).catch(() => {}); }
+    pcLevels.clear();
   }
 
   // Optimizador de fluidez: con el juego en marcha, mide cada combinación y aplica la mejor.
@@ -560,6 +604,7 @@
       title: 'Identificar fuentes de audio',
       body: h('div', { class: 'cal-body' },
         h('p', null, 'Durante unos segundos se compara lo que suena en cada programa (juego, Spotify, Discord…) con la señal de cada fuente. Haz que suenen: pon música y dispara o muévete en el juego.'),
+        h('p', { class: 'small muted' }, 'No hace falta Voicemeeter: al terminar puedes añadir cada programa que suena como una pista propia.'),
         h('div', { class: 'cal-result', id: 'id-result' })),
       foot: [h('button', { class: 'btn ghost', onclick: () => md.close() }, 'Cerrar'),
         h('button', { class: 'btn primary', id: 'id-go', html: icon('eye'), onclick: run }, 'Empezar')],
@@ -574,10 +619,27 @@
         const r = await unwrap(api.identifyAudio());
         out.innerHTML = '';
         if (!r.apps.length) out.append(h('div', { class: 'warnbox', html: icon('alert') }, h('div', null, 'No sonaba ningún programa. Pon algo de audio y vuelve a intentarlo.')));
+        // Programas que suenan y aún no tienen pista propia: se pueden añadir sin Voicemeeter.
+        const have = new Set(S.audio.filter((a) => a.kind === 'app').map((a) => String(a.target).toLowerCase()));
+        const addable = devices.appLoopback === false ? [] : r.apps.filter((x) => !have.has(x.app.toLowerCase()) && !/^(voicemeeter|audiodg|vb-audio)/i.test(x.app));
+        if (addable.length) {
+          const box = h('div', { class: 'cal-table' }, ...addable.map((x) => {
+            const info = (devices.apps || []).find((d) => d.name.toLowerCase() === x.app.toLowerCase()) || { name: x.app };
+            const btn = h('button', { class: 'btn small accent', html: icon('plus'), onclick: () => {
+              set({ audio: [...S.audio, newPcSource({ kind: 'app', target: x.app, label: appLabel(info) })] });
+              renderMixer();
+              startMeters();
+              btn.disabled = true;
+              btn.textContent = 'Añadida';
+            } }, 'Añadir pista');
+            return h('div', { class: 'cal-row' }, h('span', null, h('b', null, appLabel(info)), h('div', { class: 'small muted' }, 'suena ahora')), h('span'), btn);
+          }));
+          out.append(h('div', { class: 'hint' }, 'Programas que suenan en el PC (cada uno se graba en su propia pista, sin Voicemeeter):'), box);
+        }
         const rename = [];
-        out.append(h('div', { class: 'cal-table' }, ...r.sources.map((s) => {
+        if (r.sources.length) out.append(h('div', { class: 'cal-table' }, ...r.sources.map((s) => {
           const best = s.matches[0];
-          const sure = best && best.score >= 0.6 && s.level > 0.003;
+          const sure = best && best.score >= 0.6 && s.level > 0.003 && s.kind !== 'app';
           const app = best ? best.app.replace(/-Win64-Shipping$/i, '').replace(/\.exe$/i, '') : '';
           if (sure) rename.push({ id: s.id, label: app.charAt(0).toUpperCase() + app.slice(1).toLowerCase() });
           return h('div', { class: 'cal-row' },
@@ -611,7 +673,7 @@
       title: 'Calibrar sincronía de audio',
       body: h('div', { class: 'cal-body' },
         h('p', null, 'Aparecerá un cuadrado que parpadea arriba a la izquierda de la pantalla capturada mientras suenan 8 pitidos cortos. Se graba unos segundos y se mide cuánto tarda en llegar el sonido de cada fuente.'),
-        h('div', { class: 'warnbox neutral', html: icon('info') }, h('div', null, 'Solo se pueden calibrar las fuentes que reciben el sonido del PC (por ejemplo, las salidas B de Voicemeeter). El micrófono se deja como está.')),
+        h('div', { class: 'warnbox neutral', html: icon('info') }, h('div', null, 'Solo se pueden calibrar las fuentes que reciben el sonido del PC (el sonido del PC, un programa o las salidas B de Voicemeeter). El micrófono se deja como está.')),
         h('div', { class: 'cal-result', id: 'cal-result' })),
       foot: [h('button', { class: 'btn ghost', onclick: () => md.close() }, 'Cerrar'),
         h('button', { class: 'btn primary', id: 'cal-go', html: icon('target'), onclick: run }, 'Empezar')],

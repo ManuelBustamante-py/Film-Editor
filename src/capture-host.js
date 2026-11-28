@@ -13,6 +13,7 @@ const engine = require('./engine');
 const download = require('./download');
 const { Capture, mergeDefaults, listAudioDevices, listMonitors, listWindows, captureCaps, RESOLUTIONS, isMinimized, benchmark, setEncoderPreference } = require('./capture');
 const system = require('./system');
+const audioHelper = require('./audio-helper');
 
 const ROOT = path.join(__dirname, '..');
 const VOICE_MODELS = {
@@ -35,6 +36,7 @@ let quitting = false;
 let downloads = new Map();
 let firstRun = false;
 let sysInfo = null, sysRec = null, sysReady = null;
+let stopPcMeter = null;
 
 const userFile = (n) => path.join(app.getPath('userData'), n);
 const modelPath = (lang) => path.join(app.getPath('userData'), 'voice-models', VOICE_MODELS[lang].file);
@@ -412,8 +414,17 @@ function setupIpc() {
   handle('capture:caps', () => captureCaps());
   handle('capture:devices', async (_e, { refreshMonitors } = {}) => {
     if (!monitorsCache || refreshMonitors) monitorsCache = await listMonitors(screen.getAllDisplays());
-    const [audio, windows] = await Promise.all([listAudioDevices(), listWindows()]);
-    return { audio, monitors: monitorsCache, windows };
+    const [audio, windows, pc] = await Promise.all([listAudioDevices(), listWindows(),
+      audioHelper.list().catch(() => ({ outputs: [], apps: [], build: 0 }))]);
+    // Captura de un programa suelto: Windows 10 2004 (compilación 19041) o posterior.
+    return { audio, monitors: monitorsCache, windows, outputs: pc.outputs || [], apps: pc.apps || [], appLoopback: (pc.build || 0) >= 19041 };
+  });
+  // Medidores de las fuentes del sonido del PC (los micrófonos se miden en la interfaz).
+  handle('capture:pcMeter', (_e, sources) => {
+    if (stopPcMeter) { stopPcMeter(); stopPcMeter = null; }
+    const list = (sources || []).filter(audioHelper.isLoopback);
+    if (list.length) stopPcMeter = audioHelper.meter(list, (_ms, levels) => send('capture:pcLevels', list.map((a, i) => ({ id: a.id, level: levels[i] || 0 }))));
+    return true;
   });
   handle('capture:setSettings', (_e, patch) => {
     const wasRunning = !!capture.session;
@@ -541,6 +552,7 @@ function init(opts) {
 }
 
 async function shutdown() {
+  if (stopPcMeter) { stopPcMeter(); stopPcMeter = null; }
   quitting = true;
   stopFfPreview();
   clearInterval(statusTimer);

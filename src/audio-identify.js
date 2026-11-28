@@ -1,9 +1,11 @@
 'use strict';
 /*
- * Identifica qué programa suena en cada fuente de audio (por ejemplo, qué bus de
- * Voicemeeter lleva Spotify y cuál el juego). Durante unos segundos se mide a la vez:
+ * Identifica qué programa suena en cada fuente de audio (qué bus de Voicemeeter o qué
+ * salida del PC lleva Spotify y cuál el juego). Funciona con y sin Voicemeeter. Durante
+ * unos segundos se mide a la vez:
  *  - el nivel de cada sesión de audio de Windows (por programa), y
- *  - el nivel de cada fuente (dispositivo de entrada),
+ *  - el nivel de cada fuente (micrófonos y entradas con FFmpeg; salidas y programas con el
+ *    medidor de Windows del ayudante de audio),
  * y se busca qué programa se parece más a cada fuente (correlación de las envolventes).
  */
 const { spawn } = require('child_process');
@@ -11,6 +13,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const engine = require('./engine');
+const audioHelper = require('./audio-helper');
 
 const STEP = 0.1; // s
 
@@ -130,6 +133,16 @@ function sampleSource(src, seconds) {
   });
 }
 
+// Nivel de las fuentes del sonido del PC (salidas y programas) con el medidor de Windows.
+function sampleLoopback(sources, seconds) {
+  if (!sources.length) return Promise.resolve([]);
+  return new Promise((resolve) => {
+    const out = sources.map(() => []);
+    const stop = audioHelper.meter(sources, (ms, levels) => levels.forEach((v, i) => out[i] && out[i].push({ t: ms / 1000, v })));
+    setTimeout(() => { stop(); resolve(out); }, (seconds + 1.5) * 1000);
+  });
+}
+
 function onGrid(series, start, n, get) {
   const out = new Array(n).fill(0);
   let j = 0;
@@ -157,8 +170,10 @@ async function identify(sources, seconds = 6) {
   const sessP = runSampler(seconds);
   // Se espera a que el muestreador empiece (compila el código de Windows) antes de medir las fuentes.
   await new Promise((r) => setTimeout(r, 1800));
-  const srcP = Promise.all(sources.map((s) => sampleSource(s, seconds)));
-  const [sess, levels] = await Promise.all([sessP, srcP]);
+  const loop = sources.filter(audioHelper.isLoopback);
+  const srcP = Promise.all([Promise.all(sources.map((s) => (audioHelper.isLoopback(s) ? null : sampleSource(s, seconds)))), sampleLoopback(loop, seconds)]);
+  const [sess, [dsLevels, lbLevels]] = await Promise.all([sessP, srcP]);
+  const levels = sources.map((s, k) => (audioHelper.isLoopback(s) ? lbLevels[loop.indexOf(s)] : dsLevels[k]) || []);
   const start = Math.max(sess[0].t, ...levels.filter((l) => l.length).map((l) => l[0].t));
   const end = Math.min(sess[sess.length - 1].t, ...levels.filter((l) => l.length).map((l) => l[l.length - 1].t));
   const n = Math.max(0, Math.floor((end - start) / STEP));
@@ -182,7 +197,7 @@ async function identify(sources, seconds = 6) {
         }
         return { app: a, score: Math.round(best * 100) / 100 };
       }).sort((x, y) => y.score - x.score);
-      return { id: s.id, label: s.label, device: s.device, level, matches };
+      return { id: s.id, label: s.label, device: s.device, kind: s.kind || null, target: s.target || null, level, matches };
     }),
   };
 }
